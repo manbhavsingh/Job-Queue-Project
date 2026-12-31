@@ -1,88 +1,87 @@
-# Distributed Job Queue with Exactly-Once Semantics
+# PostgreSQL Job Queue: Leases, Retries and Idempotency
 
-A job queue built on PostgreSQL that survives worker crashes and guarantees
-each job's side effect runs **at most once and at least once — i.e.
-effectively exactly once** — even when workers die mid-job or jobs get
-redelivered.
-
-## Why this exists
-
-Real "exactly-once delivery" is impossible in a distributed system (you
-can't atomically do work AND tell someone about it across a network that
-can fail in between). Every system that claims exactly-once is really
-doing: **at-least-once delivery + idempotent processing + deduplication**.
-This project demonstrates all three layers explicitly instead of hiding
-them behind a library.
+A small distributed job queue demonstrating recoverable worker leases, concurrent job claiming, idempotent submission, effect-claim deduplication, and a FastAPI interface. The implementation is a learning prototype, not a production guarantee of exactly-once external effects.
 
 ## Architecture
 
-```
+```text
 producer.py  →  [ jobs table (Postgres) ]  ←→  worker.py (N instances)
                         ↑                            ↓
                     reaper.py                   effects.py
-                 (recovers stuck jobs)      (idempotent side effects)
+                 (recovers stuck jobs)      (effect-claim tracking)
 
 api.py  →  HTTP layer over the same tables (submit / status / requeue)
 ```
 
-There is no message broker (no Kafka/RabbitMQ/Redis). PostgreSQL itself
-is the broker, using row locks as the coordination primitive. This is a
-legitimate, widely-used pattern (Rails' Solid Queue, GoodJob, and many
-production systems work exactly this way) and it's easier to reason
-about and defend than a black-box broker.
+PostgreSQL coordinates workers through row locks. There is no separate message broker. Expired leases permit redelivery until the retry limit is reached.
 
-## The three layers of "exactly-once", and where each lives
-
-| Problem | Mechanism | File |
+| Concern | Mechanism | Evidence |
 |---|---|---|
-| Duplicate **submission** (client retries a request) | `idempotency_key UNIQUE` + `ON CONFLICT DO NOTHING` | `producer.py`, `schema.sql` |
-| Duplicate **pickup** (two workers grab the same job) | `SELECT ... FOR UPDATE SKIP LOCKED` | `worker.py: claim_job()` |
-| **Crash recovery** (worker dies mid-job) | Lease (`lease_expires_at`) + background reaper | `reaper.py` |
-| Duplicate **side effect** (job redelivered after crash) | Idempotent effect claim table | `effects.py` |
-| Poison jobs (always fail) | `attempts >= max_attempts` → `dead_letter` | `worker.py`, `reaper.py` |
+| Duplicate submission | Unique `idempotency_key`, insert on conflict | [producer.py](producer.py), [schema.sql](schema.sql) |
+| Concurrent claiming | `SELECT ... FOR UPDATE SKIP LOCKED` and transactional state update | [worker.py](worker.py) |
+| Recover abandoned work | Expiring lease and background reaper | [reaper.py](reaper.py) |
+| Effect deduplication | Primary-key claim record in `job_effects` | [effects.py](effects.py) |
+| Retry exhaustion | Attempt limit and `dead_letter` | [worker.py](worker.py), [reaper.py](reaper.py) |
 
-## Files
+## Quickstart (local disposable test database)
 
-- `schema.sql` — table + indexes
-- `producer.py` — submits jobs idempotently
-- `worker.py` — claims, processes, completes/fails jobs
-- `reaper.py` — background process that recovers jobs from dead workers
-- `effects.py` — the idempotent side-effect layer (the real "exactly-once")
-- `chaos_test.py` — **kills a worker mid-job on purpose** and proves the
-  side effect still only happened once
-- `api.py` — FastAPI wrapper: `POST /jobs`, `GET /jobs/{id}`,
-  `GET /queue/stats`, `POST /jobs/{id}/requeue`
-
-## Running it
+Prerequisites: Python 3, Docker (or an equivalent local PostgreSQL instance), and an unused localhost port 5432. Run from the repository root in a shell. The demo uses local-only development credentials; do not use them in production.
 
 ```bash
-psql -d jobqueue -f schema.sql
-python3 producer.py          # submit some jobs
-python3 worker.py &          # run one or more workers
-python3 reaper.py &          # background recovery loop
-python3 chaos_test.py        # prove exactly-once under a simulated crash
-uvicorn api:app --port 8000  # HTTP API
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install psycopg2-binary fastapi uvicorn
+
+docker run --rm -d --name jobqueue-demo \
+  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=jobqueue \
+  -p 127.0.0.1:5432:5432 postgres:16
+# Wait until the following reports that the database is accepting connections:
+docker exec jobqueue-demo pg_isready -U postgres -d jobqueue
+docker exec -i jobqueue-demo psql -U postgres -d jobqueue < schema.sql
+
+# The normal scripts use libpq's environment defaults for user/password,
+# whereas chaos_test.py currently hardcodes these local demo credentials.
+export PGUSER=postgres PGPASSWORD=postgres
 ```
 
-## Design decisions
+**Crash-recovery demonstration:** run this first, in a fresh database, with no other workers/reapers running. The demo removes the local `outbox.log` and uses a fixed idempotency key, so use a disposable checkout and reset the demo database before repeating.
 
-- **Why Postgres instead of Kafka/SQS/Redis?** Fewer moving parts, ACID
-  transactions give you locking + state changes atomically for free, and
-  `SKIP LOCKED` was purpose-built by Postgres for this exact queue pattern.
-  Trade-off: doesn't scale to Kafka's throughput, and polling has more
-  latency than a push-based broker. Kafka/SQS would make more sense at a
-  scale where a single Postgres instance can't take the write load.
-- **Why a lease instead of "workers report their own crash"?** A crashed
-  worker can't report anything — that's what makes it a crash. The lease
-  is a timeout owned by the *system*, not the worker, so recovery doesn't
-  depend on the failed component doing anything right.
-- **Why is the effects table separate from the jobs table?** Because the
-  crash can happen in the gap *between* "did the work" and "marked job
-  done" — those two things are not atomic across a process crash. A
-  separate claim step that happens *before* the real work, with its own
-  commit, is what closes that gap.
-- **What's NOT handled:** poison-message storms, priority queues,
-  exactly-once *ordering* (this only guarantees each job runs once, not
-  that jobs run in a strict global order), and horizontal scaling past
-  what one Postgres primary can take (would need partitioning/sharding
-  the jobs table, or migrating to a log-based broker).
+```bash
+python chaos_test.py
+```
+
+The script submits a job, intentionally terminates a worker after its simulated effect but before completion, expires the lease, runs a recovery cycle, and checks that the local effect log contains exactly one matching line. This tests one specific crash window; it does not prove arbitrary-crash or real external exactly-once delivery. The script is linked for inspection: [chaos_test.py](chaos_test.py).
+
+For API exploration, start the server in another terminal with the same virtual environment and PostgreSQL environment:
+
+```bash
+uvicorn api:app --port 8000
+```
+
+Open `http://127.0.0.1:8000/docs` for interactive API documentation. For manual queue processing, use the following commands from the same environment (not simultaneously with the crash demo):
+
+```bash
+python producer.py
+python worker.py       # exits when no pending jobs remain
+python reaper.py       # runs continuously; Ctrl+C to stop
+```
+
+Stop the disposable database container when done: `docker stop jobqueue-demo`. The commands above are derived from the source; this documentation change did not execute the Docker/PostgreSQL demo.
+
+## Current reliability boundaries
+
+This repository does **not** claim general exactly-once external effects.
+
+- The existing crash test covers **after effect / before acknowledgement** only.
+- `try_claim_effect()` commits an effect marker before the worker writes the local log. A crash after the marker commits but before the append can leave zero actual effects. A retry then skips the effect and marks the job complete. The marker tracks a claim, not proof of durable delivery.
+- Completion and failure updates currently match by job ID alone; there is no compare-and-set against the current lease owner or fencing token. A delayed worker may update a job after lease expiry and reassignment.
+- `claim_job()` returns the original attempt count before incrementing it. The immediate failure path therefore uses a stale count when deciding whether to dead-letter.
+- The API and CLI are prototypes. Dependencies are not lockfile-pinned and the demonstration does not cover real email/payment providers, long-running work or production security.
+
+A concrete next iteration is to make the simulated effect and acknowledgment transactional in PostgreSQL, use ownership/fencing checks for state transitions, use a persistent outbox with downstream idempotency for external effects, and add deterministic tests for each crash window and stale lease. The guarantee must then match the failure model that the tests actually cover.
+
+## Design trade-offs
+
+PostgreSQL is a useful baseline: ACID transactions and `SKIP LOCKED` enable simple atomic claiming. A dedicated broker may be preferable at larger throughput or if push-based delivery and partitioned scaling are needed. A lease lets the system recover abandoned work without relying on the failed worker to report its own crash, but it must be paired with ownership protection to avoid stale updates.
+
+The prototype is intentionally narrow; it does not provide strict global job ordering or horizontal scaling beyond a single database primary.
