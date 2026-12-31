@@ -1,52 +1,22 @@
-"""
-effects.py — this is the piece that ACTUALLY delivers "exactly-once" side
-effects, not just exactly-once job scheduling.
+"""Transactional outbox write and demo receiver; no real external side effects."""
+import json
+import uuid
+from contextlib import closing
+from db import connect
 
-The scary scenario this defends against:
-    1. Worker claims job, does the real work (e.g. sends an email, charges
-       a card, writes a row somewhere).
-    2. Worker crashes/network-partitions BEFORE it can UPDATE jobs SET
-       status='completed'.
-    3. Lease expires, reaper puts the job back to 'pending'.
-    4. A different worker picks it up and does the work AGAIN.
+def enqueue_effect(cur, job_id, job_type, payload):
+    """Caller owns the transaction; never commit the intent independently."""
+    event_id = str(uuid.uuid4())
+    cur.execute("""
+        INSERT INTO job_outbox (job_id,event_id,job_type,payload)
+        VALUES (%s,%s,%s,%s)
+    """, (job_id, event_id, job_type, json.dumps(payload)))
+    return event_id
 
-Without this table, step 4 = duplicate email / duplicate charge, even
-though every lock/lease mechanism worked "correctly". This is why real
-systems separate "job scheduling exactly-once" (easy-ish) from
-"side-effect exactly-once" (this table).
-
-Pattern: before performing any side effect, atomically claim an
-"effect record" keyed by job id. If the claim fails (row already exists),
-someone already did the work — skip it and just move the job to completed.
-"""
-import psycopg2
-
-EFFECTS_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS job_effects (
-    job_id      BIGINT PRIMARY KEY REFERENCES jobs(id),
-    applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-"""
-
-
-def ensure_effects_table(conn):
-    with conn.cursor() as cur:
-        cur.execute(EFFECTS_TABLE_SQL)
-    conn.commit()
-
-
-def try_claim_effect(conn, job_id) -> bool:
-    """Returns True if this call is the one that gets to perform the
-    real side effect. Returns False if it was already applied before."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO job_effects (job_id) VALUES (%s)
-            ON CONFLICT (job_id) DO NOTHING
-            RETURNING job_id
-            """,
-            (job_id,),
-        )
-        claimed = cur.fetchone() is not None
-    conn.commit()
-    return claimed
+def deliver_to_demo_receiver(event):
+    """Independent commit; duplicate event IDs do not repeat the simulated effect."""
+    with closing(connect()) as conn, conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO demo_deliveries (event_id,job_id,job_type,payload)
+            VALUES (%s,%s,%s,%s) ON CONFLICT (event_id) DO NOTHING
+        """, (event["event_id"], event["job_id"], event["job_type"], json.dumps(event["payload"])))

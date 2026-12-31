@@ -1,81 +1,77 @@
-"""
-api.py — thin HTTP layer over the queue. Run with:
-    uvicorn api:app --reload --port 8000
-
-Endpoints:
-    POST /jobs          submit a job (idempotency_key required)
-    GET  /jobs/{id}      check status/result
-    GET  /queue/stats    counts by status (pending/processing/completed/dead_letter)
-    POST /jobs/{id}/requeue   manually move a dead-lettered job back to pending
-"""
+"""HTTP API for submit, job/delivery status, counters and dead-letter requeue."""
+from contextlib import closing
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import psycopg2
-import psycopg2.extras
-import json
-
+from psycopg2.extras import RealDictCursor
+from db import connect
 import producer
 
-DSN = "dbname=jobqueue host=localhost"
-app = FastAPI(title="Job Queue API")
-
-
-def get_conn():
-    return psycopg2.connect(DSN, cursor_factory=psycopg2.extras.RealDictCursor)
-
+app = FastAPI(title="Fault-Tolerant Job Queue", version="2.0")
 
 class SubmitRequest(BaseModel):
-    idempotency_key: str
-    job_type: str
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    job_type: str = Field(min_length=1, max_length=100)
     payload: dict
-
+    max_attempts: int = Field(default=5, ge=1, le=20)
 
 @app.post("/jobs")
 def submit(req: SubmitRequest):
-    job_id = producer.submit_job(req.idempotency_key, req.job_type, req.payload)
+    try:
+        job_id = producer.submit_job(req.idempotency_key, req.job_type, req.payload, req.max_attempts)
+    except ValueError as exc:
+        raise HTTPException(409 if "already bound" in str(exc) else 422, str(exc)) from exc
     return {"job_id": job_id}
-
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: int):
-    conn = get_conn()
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, status, attempts, result, last_error FROM jobs WHERE id=%s",
-            (job_id,),
-        )
+    with closing(connect()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT j.id,j.status,j.attempts,j.max_attempts,j.result,j.last_error,
+                j.available_at,j.lease_expires_at,j.created_at,j.updated_at,
+                CASE WHEN o.job_id IS NULL THEN 'not_queued'
+                     WHEN o.delivered_at IS NULL THEN 'pending' ELSE 'delivered' END AS delivery_status,
+                o.delivered_at
+            FROM jobs j LEFT JOIN job_outbox o ON o.job_id=j.id WHERE j.id=%s
+        """, (job_id,))
         row = cur.fetchone()
-    conn.close()
     if row is None:
         raise HTTPException(404, "job not found")
     return row
 
-
 @app.get("/queue/stats")
 def stats():
-    conn = get_conn()
-    with conn.cursor() as cur:
-        cur.execute("SELECT status, count(*) FROM jobs GROUP BY status")
-        rows = cur.fetchall()
-    conn.close()
-    return {r["status"]: r["count"] for r in rows}
+    with closing(connect()) as conn, conn, conn.cursor() as cur:
+        cur.execute("SELECT status,count(*) FROM jobs GROUP BY status")
+        counts = dict(cur.fetchall())
+    return {status: counts.get(status,0) for status in ("pending","processing","completed","dead_letter")}
 
+@app.get("/queue/delivery-stats")
+def delivery_stats():
+    with closing(connect()) as conn, conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FILTER (WHERE delivered_at IS NULL),count(*) FILTER (WHERE delivered_at IS NOT NULL) FROM job_outbox")
+        pending, delivered = cur.fetchone()
+    return {"pending":pending,"delivered":delivered}
+
+@app.get("/health")
+def health():
+    try:
+        with closing(connect(connect_timeout=3)) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM jobs LIMIT 1")
+    except psycopg2.Error as exc:
+        raise HTTPException(503,"database unavailable or schema missing") from exc
+    return {"status":"ok"}
 
 @app.post("/jobs/{job_id}/requeue")
 def requeue(job_id: int):
-    conn = get_conn()
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE jobs SET status='pending', attempts=0, last_error=NULL
-            WHERE id=%s AND status='dead_letter'
-            RETURNING id
-            """,
-            (job_id,),
-        )
+    with closing(connect()) as conn, conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE jobs SET status='pending',attempts=0,last_error=NULL,result=NULL,
+                locked_by=NULL,lease_token=NULL,lease_expires_at=NULL,
+                available_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE id=%s AND status='dead_letter' RETURNING id
+        """, (job_id,))
         row = cur.fetchone()
-    conn.commit()
-    conn.close()
     if row is None:
-        raise HTTPException(400, "job not dead_letter or not found")
-    return {"requeued": job_id}
+        raise HTTPException(400,"job not dead_letter or not found")
+    return {"requeued":job_id}

@@ -1,87 +1,103 @@
-# PostgreSQL Job Queue: Leases, Retries and Idempotency
+# Fault-Tolerant PostgreSQL Job Queue (V2)
 
-A small distributed job queue demonstrating recoverable worker leases, concurrent job claiming, idempotent submission, effect-claim deduplication, and a FastAPI interface. The implementation is a learning prototype, not a production guarantee of exactly-once external effects.
+A Python/FastAPI distributed queue using PostgreSQL instead of a separate broker. Multiple workers claim work concurrently, expired leases recover automatically, failed jobs retry with bounded backoff, and a transactional outbox separates job completion from effect delivery.
 
 ## Architecture
 
-```text
-producer.py  →  [ jobs table (Postgres) ]  ←→  worker.py (N instances)
-                        ↑                            ↓
-                    reaper.py                   effects.py
-                 (recovers stuck jobs)      (effect-claim tracking)
-
-api.py  →  HTTP layer over the same tables (submit / status / requeue)
+```mermaid
+flowchart LR
+    Client --> API[FastAPI / producer]
+    API --> J[(jobs)]
+    J --> W[Workers: SKIP LOCKED]
+    W -->|same transaction| J
+    W -->|same transaction| O[(job_outbox)]
+    R[Lease reaper] --> J
+    O --> D[Dispatcher]
+    D -->|stable event ID| S[(Demo receiver)]
+    D -->|ack after receipt| O
 ```
 
-PostgreSQL coordinates workers through row locks. There is no separate message broker. Expired leases permit redelivery until the retry limit is reached.
+| Mechanism | Implementation |
+|---|---|
+| Submission deduplication | Unique idempotency key; conflicting payload/key reuse rejected |
+| Concurrent workers | Atomic `FOR UPDATE SKIP LOCKED` claim and updated attempt count |
+| Lease fencing | Fresh UUID per claim, compare-and-set completion/failure, expiry check and renewal |
+| Crash recovery | Reaper returns expired work to pending or dead-letters exhausted work |
+| Retries | Exponential backoff capped at 60s; configurable attempt limit |
+| Durable intent | Outbox insert and job completion share one PostgreSQL transaction |
+| Delivery | Retryable dispatcher with stable event ID and idempotent simulated receiver |
 
-| Concern | Mechanism | Evidence |
+**Guarantee:** the queue supports deduplicated submission and at-least-once job *attempts* until retry exhaustion. Once a job commits completion, its delivery intent is durable. The demo receiver deduplicates each event ID transactionally, including when the dispatcher crashes after receipt but before its acknowledgement. This is not exactly-once delivery to arbitrary external services. No real email or payments are sent.
+
+## Start locally
+
+Requires Docker Compose. This uses loopback-only bindings and development credentials. Do not expose the unauthenticated API or database publicly.
+
+```bash
+docker compose up --build --scale worker=3 -d
+docker compose ps
+```
+
+Open **http://localhost:8000/docs** for interactive Swagger API documentation. Submit a simulated email:
+
+```bash
+curl -s -X POST http://localhost:8000/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"idempotency_key":"demo-1","job_type":"send_email","payload":{"to":"demo@example.invalid"},"max_attempts":3}'
+curl -s http://localhost:8000/queue/stats
+curl -s http://localhost:8000/queue/delivery-stats
+# Replace 1 with returned job_id:
+curl -s http://localhost:8000/jobs/1
+docker compose logs -f worker dispatcher reaper
+```
+
+Reusing the exact request returns the existing ID; reusing the key for a different request returns HTTP 409. `completed` means processing and outbox insertion are committed; `delivery_status` distinguishes `not_queued`, `pending`, and `delivered`. Submit `echo` for arbitrary JSON object demo payloads; unsupported jobs or invalid email payloads fail and eventually dead-letter. No external provider is contacted.
+
+```bash
+docker compose down
+```
+
+The V2 volume persists by default. A separate V2 database/schema is required; **do not use an existing V1 database**. V1 markers indicate only attempted claims, not verified deliveries. Back up old data and reconcile independently if migrating; there is intentionally no automatic destructive migration.
+
+## API
+
+| Method | Route | Result |
 |---|---|---|
-| Duplicate submission | Unique `idempotency_key`, insert on conflict | [producer.py](producer.py), [schema.sql](schema.sql) |
-| Concurrent claiming | `SELECT ... FOR UPDATE SKIP LOCKED` and transactional state update | [worker.py](worker.py) |
-| Recover abandoned work | Expiring lease and background reaper | [reaper.py](reaper.py) |
-| Effect deduplication | Primary-key claim record in `job_effects` | [effects.py](effects.py) |
-| Retry exhaustion | Attempt limit and `dead_letter` | [worker.py](worker.py), [reaper.py](reaper.py) |
+| POST | /jobs | Submit or reuse matching request |
+| GET | /jobs/{id} | Job attempt count, status and delivery status |
+| GET | /queue/stats | Counts by job state |
+| GET | /queue/delivery-stats | Pending and delivered events |
+| POST | /jobs/{id}/requeue | Reset a dead-lettered job for a fresh attempt |
+| GET | /health | Database/schema reachability |
 
-## Quickstart (local disposable test database)
+## Tests and fault-injection
 
-Prerequisites: Python 3, Docker (or an equivalent local PostgreSQL instance), and an unused localhost port 5432. Run from the repository root in a shell. The demo uses local-only development credentials; do not use them in production.
+Tests use a PostgreSQL service with unique per-test schemas; they do not truncate application data. Use a disposable database. GitHub Actions runs the integration suite against PostgreSQL 16.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install psycopg2-binary fastapi uvicorn
-
-docker run --rm -d --name jobqueue-demo \
-  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=jobqueue \
-  -p 127.0.0.1:5432:5432 postgres:16
-# Wait until the following reports that the database is accepting connections:
-docker exec jobqueue-demo pg_isready -U postgres -d jobqueue
-docker exec -i jobqueue-demo psql -U postgres -d jobqueue < schema.sql
-
-# The normal scripts use libpq's environment defaults for user/password,
-# whereas chaos_test.py currently hardcodes these local demo credentials.
-export PGUSER=postgres PGPASSWORD=postgres
-```
-
-**Crash-recovery demonstration:** run this first, in a fresh database, with no other workers/reapers running. The demo removes the local `outbox.log` and uses a fixed idempotency key, so use a disposable checkout and reset the demo database before repeating.
-
-```bash
+python -m pip install -r requirements-dev.txt
+# If using local Compose database:
+export TEST_DATABASE_URL=postgresql://queue:queue_dev_only@127.0.0.1:5433/jobqueue
+python -m pytest -q
 python chaos_test.py
 ```
 
-The script submits a job, intentionally terminates a worker after its simulated effect but before completion, expires the lease, runs a recovery cycle, and checks that the local effect log contains exactly one matching line. This tests one specific crash window; it does not prove arbitrary-crash or real external exactly-once delivery. The script is linked for inspection: [chaos_test.py](chaos_test.py).
+The suite exercises retry limits, stale and expired lease fencing, lease renewal, concurrent claiming, idempotency conflicts, retry delay, and the HTTP interface. Two real subprocess exits exercise transactional boundaries:
 
-For API exploration, start the server in another terminal with the same virtual environment and PostgreSQL environment:
+1. A worker exits after inserting intent and marking completion but *before commit*. PostgreSQL rolls back both changes; lease expiry permits recovery.
+2. A dispatcher exits *after* the independent demo receiver commits but before marking delivery. The stable event ID prevents duplicate durable receipt when dispatch repeats.
 
-```bash
-uvicorn api:app --port 8000
-```
+The receiver and outbox are separate transactions in the same PostgreSQL database for a controlled demonstration. With a remote non-idempotent provider, a crash between provider success and acknowledgement cannot be solved by this database alone. A production relay needs provider-side idempotency, bounded request timeouts, leased delivery, per-event retry/dead-letter handling and monitoring. A production deployment also needs authenticated endpoints, proper secrets, telemetry, migrations, backups/failover, and load testing. There is no strict global FIFO or availability guarantee across PostgreSQL failures.
 
-Open `http://127.0.0.1:8000/docs` for interactive API documentation. For manual queue processing, use the following commands from the same environment (not simultaneously with the crash demo):
+## Repository map
 
-```bash
-python producer.py
-python worker.py       # exits when no pending jobs remain
-python reaper.py       # runs continuously; Ctrl+C to stop
-```
-
-Stop the disposable database container when done: `docker stop jobqueue-demo`. The commands above are derived from the source; this documentation change did not execute the Docker/PostgreSQL demo.
-
-## Current reliability boundaries
-
-This repository does **not** claim general exactly-once external effects.
-
-- The existing crash test covers **after effect / before acknowledgement** only.
-- `try_claim_effect()` commits an effect marker before the worker writes the local log. A crash after the marker commits but before the append can leave zero actual effects. A retry then skips the effect and marks the job complete. The marker tracks a claim, not proof of durable delivery.
-- Completion and failure updates currently match by job ID alone; there is no compare-and-set against the current lease owner or fencing token. A delayed worker may update a job after lease expiry and reassignment.
-- `claim_job()` returns the original attempt count before incrementing it. The immediate failure path therefore uses a stale count when deciding whether to dead-letter.
-- The API and CLI are prototypes. Dependencies are not lockfile-pinned and the demonstration does not cover real email/payment providers, long-running work or production security.
-
-A concrete next iteration is to make the simulated effect and acknowledgment transactional in PostgreSQL, use ownership/fencing checks for state transitions, use a persistent outbox with downstream idempotency for external effects, and add deterministic tests for each crash window and stale lease. The guarantee must then match the failure model that the tests actually cover.
-
-## Design trade-offs
-
-PostgreSQL is a useful baseline: ACID transactions and `SKIP LOCKED` enable simple atomic claiming. A dedicated broker may be preferable at larger throughput or if push-based delivery and partitioned scaling are needed. A lease lets the system recover abandoned work without relying on the failed worker to report its own crash, but it must be paired with ownership protection to avoid stale updates.
-
-The prototype is intentionally narrow; it does not provide strict global job ordering or horizontal scaling beyond a single database primary.
+- `schema.sql` – state, indexes, durable outbox and demo receiver
+- `producer.py` – idempotent enqueue
+- `worker.py` – fenced claims, retries and atomic completion
+- `reaper.py` – expired-lease recovery
+- `effects.py`, `dispatcher.py` – outbox and idempotent receiver
+- `api.py` – job/status/health HTTP API
+- `tests/`, `chaos_test.py` – integration and process-crash tests
+- `compose.yaml`, `Dockerfile` – reproducible local services

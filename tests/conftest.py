@@ -13,13 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 def postgres_url(tmp_path_factory):
     url = os.environ.get("TEST_DATABASE_URL")
     if url:
-        return url
+        yield url
+        return
     try:
         import pgserver
     except ImportError:
         pytest.fail("Set TEST_DATABASE_URL to a disposable PostgreSQL database or install pgserver.")
     server = pgserver.get_server(tmp_path_factory.mktemp("postgres"), cleanup_mode="delete")
-    return server.get_uri()
+    yield server.get_uri()
+    server.cleanup()
 
 @pytest.fixture
 def db(postgres_url, monkeypatch):
