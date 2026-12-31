@@ -1,6 +1,9 @@
 """HTTP API for submit, job/delivery status, counters and dead-letter requeue."""
 from contextlib import closing
-from fastapi import FastAPI, HTTPException
+from pathlib import Path
+from typing import Literal
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -14,6 +17,23 @@ class SubmitRequest(BaseModel):
     job_type: str = Field(min_length=1, max_length=100)
     payload: dict
     max_attempts: int = Field(default=5, ge=1, le=20)
+
+@app.get("/", include_in_schema=False)
+def dashboard():
+    return FileResponse(Path(__file__).resolve().parent / "static" / "dashboard.html")
+
+@app.get("/jobs")
+def list_jobs(limit: int = Query(30, ge=1, le=100),
+              status: Literal["pending","processing","completed","dead_letter"] | None = None):
+    with closing(connect()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT j.id,j.job_type,j.status,j.attempts,j.max_attempts,j.updated_at,
+                CASE WHEN o.job_id IS NULL THEN 'not_queued'
+                     WHEN o.delivered_at IS NULL THEN 'pending' ELSE 'delivered' END AS delivery_status
+            FROM jobs j LEFT JOIN job_outbox o ON o.job_id=j.id
+            WHERE (%s::text IS NULL OR j.status=%s) ORDER BY j.id DESC LIMIT %s
+        """, (status,status,limit))
+        return cur.fetchall()
 
 @app.post("/jobs")
 def submit(req: SubmitRequest):

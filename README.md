@@ -38,7 +38,7 @@ docker compose up --build --scale worker=3 -d
 docker compose ps
 ```
 
-Open **http://localhost:8000/docs** for interactive Swagger API documentation. Submit a simulated email:
+Open **http://localhost:8000** for the operations dashboard (live counters, submit, recent jobs, status filters and dead-letter requeue). Visit **http://localhost:8000/docs** for interactive Swagger API documentation. Submit a simulated email:
 
 ```bash
 curl -s -X POST http://localhost:8000/jobs \
@@ -64,6 +64,7 @@ The V2 volume persists by default. A separate V2 database/schema is required; **
 | Method | Route | Result |
 |---|---|---|
 | POST | /jobs | Submit or reuse matching request |
+| GET | /jobs | Recent jobs with optional status filter and limit |
 | GET | /jobs/{id} | Job attempt count, status and delivery status |
 | GET | /queue/stats | Counts by job state |
 | GET | /queue/delivery-stats | Pending and delivered events |

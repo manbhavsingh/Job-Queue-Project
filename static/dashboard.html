@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Queue Operations | PostgreSQL Job Queue</title>
+<style>
+:root{color-scheme:dark;--bg:#0a101d;--panel:#141f30;--line:#26344a;--text:#edf3fa;--muted:#a7b9cd;--accent:#61e0b9}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:32px 22px 50px}header{display:flex;justify-content:space-between;gap:15px;align-items:center;margin-bottom:24px;flex-wrap:wrap}
+h1{font-size:30px;margin:0}h2{font-size:18px;margin:0 0 14px}p{color:var(--muted);margin:4px 0}
+small{color:var(--muted)}a{color:var(--accent)}.badge{border:1px solid var(--line);padding:7px 12px;border-radius:100px;color:var(--accent)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:20px 0}.card,section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px}.card strong{font-size:26px;display:block;font-variant-numeric:tabular-nums}
+section{margin:15px 0}.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:block;color:var(--muted);font-size:13px;flex:1;min-width:140px}
+input,select,textarea,button{font:inherit;border-radius:7px;border:1px solid var(--line);padding:10px;background:#0a1322;color:var(--text);width:100%;margin-top:5px}textarea{resize:vertical;min-height:64px}
+button{width:auto;cursor:pointer;background:#164c48;color:#c8ffed;border-color:#308575;font-weight:600}button:disabled{opacity:.5;cursor:not-allowed}button.secondary{background:#17263a;border-color:var(--line);color:var(--text)}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px;white-space:nowrap}th,td{padding:10px 8px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--muted);text-transform:uppercase}.scroll{overflow:auto}.status{font-weight:600;color:#dce7f5}.completed,.delivered{color:var(--accent)}.dead_letter{color:#ff9b9b}.processing,.pending{color:#f7cf86}#message{min-height:24px;color:var(--accent)}.problem{color:#ff9b9b!important}
+@media(max-width:550px){main{padding:20px 12px}h1{font-size:24px}}
+</style>
+</head>
+<body><main>
+<header><div><h1>Queue Operations</h1><p>PostgreSQL-backed jobs · fenced leases · transactional outbox</p></div><span id="health" class="badge" role="status">Connecting…</span></header>
+<p>Local demo only. Jobs deliver to a simulated receiver; nothing is sent externally. <a href="/docs">API docs</a></p>
+<div class="cards" aria-label="Queue counts">
+<div class="card"><small>Pending jobs</small><strong id="pending">–</strong></div>
+<div class="card"><small>Processing</small><strong id="processing">–</strong></div>
+<div class="card"><small>Completed jobs</small><strong id="completed">–</strong></div>
+<div class="card"><small>Dead letter</small><strong id="dead_letter">–</strong></div>
+<div class="card"><small>Undelivered events</small><strong id="undelivered">–</strong></div>
+<div class="card"><small>Delivered events</small><strong id="delivered">–</strong></div></div>
+<section><h2>Submit a simulated job</h2><form id="submit-form">
+<div class="row"><label>Idempotency key<input id="key" required maxlength="256"></label>
+<label>Job type<select id="type"><option>send_email</option><option>echo</option></select></label>
+<label>Max attempts<input id="attempts" type="number" value="3" min="1" max="20" required></label></div>
+<label>JSON payload<textarea id="payload" required>{"to":"demo@example.invalid"}</textarea></label>
+<button type="submit">Enqueue job</button></form><p id="message" role="status" aria-live="polite"></p></section>
+<section><div class="row"><h2>Recent jobs</h2><label>Status<select id="filter"><option value="">All</option><option>pending</option><option>processing</option><option>completed</option><option>dead_letter</option></select></label><button class="secondary" id="refresh" type="button">Refresh</button></div>
+<p><small>Automatically updates every 3 seconds. Completed means the outbox was committed, not necessarily delivered.</small></p>
+<div class="scroll"><table><thead><tr><th>ID</th><th>Type</th><th>Job status</th><th>Attempts</th><th>Delivery</th><th>Updated</th><th>Action</th></tr></thead><tbody id="jobs"></tbody></table></div></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let busy=false;
+async function request(url, options){
+ const res=await fetch(url, options);
+ if(!res.ok){let detail;try{detail=await res.json()}catch{}throw Error(typeof detail?.detail==="string"?detail.detail:"HTTP "+res.status)}
+ return res.json()
+}
+function notice(msg,bad=false){$("message").textContent=msg;$("message").classList.toggle("problem",bad)}
+function newKey(){return "demo-"+Date.now()+"-"+Math.random().toString(36).slice(2,7)}
+$("key").value=newKey();
+function td(row,value,kind){const cell=document.createElement("td");cell.textContent=String(value??"–");if(kind)cell.className="status "+kind;row.appendChild(cell);return cell}
+function renderJobs(jobs){
+ const target=$("jobs");target.replaceChildren();
+ if(!jobs.length){const row=document.createElement("tr");const cell=td(row,"No matching jobs");cell.colSpan=7;target.appendChild(row);return}
+ for(const j of jobs){
+  const row=document.createElement("tr");
+  td(row,j.id);td(row,j.job_type);td(row,j.status,j.status);td(row,j.attempts+"/"+j.max_attempts);
+  td(row,j.delivery_status,j.delivery_status);td(row,new Date(j.updated_at).toLocaleString());
+  const action=td(row,"");
+  if(j.status==="dead_letter"){
+   const button=document.createElement("button");button.textContent="Requeue";button.className="secondary";
+   button.onclick=async()=>{button.disabled=true;try{await request("/jobs/"+j.id+"/requeue",{method:"POST"});notice("Requeued job "+j.id);await refresh()}catch(e){notice(e.message,true);button.disabled=false}};
+   action.appendChild(button)
+  }else{const a=document.createElement("a");a.href="/jobs/"+j.id;a.textContent="JSON";action.appendChild(a)}
+  target.appendChild(row)
+ }
+}
+async function refresh(){
+ if(busy)return;busy=true;
+ try{
+  const qp=new URLSearchParams({limit:"30"});if($("filter").value)qp.set("status",$("filter").value);
+  const [health,stats,delivery,jobs]=await Promise.all([request("/health"),request("/queue/stats"),request("/queue/delivery-stats"),request("/jobs?"+qp)]);
+  $("health").textContent="Database healthy";$("health").classList.remove("problem");
+  for(const k of ["pending","processing","completed","dead_letter"])$(k).textContent=stats[k];
+  $("undelivered").textContent=delivery.pending;$("delivered").textContent=delivery.delivered;
+  renderJobs(jobs)
+ }catch(e){$("health").textContent="Connection unavailable";$("health").classList.add("problem")}
+ finally{busy=false}
+}
+$("submit-form").onsubmit=async(e)=>{
+ e.preventDefault();const btn=e.target.querySelector("button");btn.disabled=true;
+ try{const payload=JSON.parse($("payload").value);
+ const result=await request("/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:$("key").value,job_type:$("type").value,payload,max_attempts:Number($("attempts").value)})});
+ notice("Job "+result.job_id+" accepted. Same key and request returns the same ID.");await refresh()
+ }catch(err){notice(err.message,true)}finally{btn.disabled=false}
+};
+$("refresh").onclick=refresh;$("filter").onchange=refresh;refresh();setInterval(refresh,3000);
+</script></body></html>

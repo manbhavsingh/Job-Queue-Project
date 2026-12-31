@@ -74,10 +74,11 @@ def test_reclaim_same_worker_has_unique_token(db):
 def test_competing_claims_do_not_duplicate(db):
     from concurrent.futures import ThreadPoolExecutor
     import os
+    from contextlib import closing
     for i in range(24):
         submit(f"job-{i}")
     def claim_all(_):
-        with psycopg2.connect(os.environ["DATABASE_URL"]) as conn:
+        with closing(psycopg2.connect(os.environ["DATABASE_URL"])) as conn:
             ids = []
             while (job := worker.claim_job(conn)):
                 ids.append(job["id"])
@@ -162,3 +163,18 @@ def test_dead_letter_requeue_clears_lease_and_has_fresh_token(db):
     second=worker.claim_job(db)
     assert second["attempts"]==1 and second["lease_token"]!=first["lease_token"]
     assert not worker.complete_job(db,job_id,{},lease_token=first["lease_token"])
+
+def test_dashboard_and_recent_jobs_filter(db):
+    from fastapi.testclient import TestClient
+    import api
+    first=submit("first")
+    second=submit("second")
+    worker.run(max_jobs=1)
+    with TestClient(api.app) as client:
+        page=client.get("/")
+        assert page.status_code==200
+        assert "Queue Operations" in page.text
+        assert client.get("/jobs",params={"limit":1}).json()[0]["id"]==second
+        assert [row["id"] for row in client.get("/jobs",params={"status":"completed"}).json()]==[first]
+        assert client.get("/jobs",params={"limit":0}).status_code==422
+        assert client.get("/jobs",params={"status":"invalid"}).status_code==422
