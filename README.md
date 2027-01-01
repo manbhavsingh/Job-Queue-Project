@@ -2,6 +2,8 @@
 
 A Python/FastAPI distributed queue using PostgreSQL instead of a separate broker. Multiple workers claim work concurrently, expired leases recover automatically, failed jobs retry with bounded backoff, and a transactional outbox separates job completion from effect delivery.
 
+**Verification:** [GitHub Actions: 16 passing integration tests and three-worker Docker Compose smoke test](https://github.com/manbhavsingh/Job-Queue-Project/actions/runs/53082402944).
+
 ## Architecture
 
 ```mermaid
